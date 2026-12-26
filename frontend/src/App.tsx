@@ -150,10 +150,20 @@ export default function App() {
                 className={`px-1.5 py-0.5 rounded font-medium ${
                   overview?.groq_mode === "groq_live"
                     ? "bg-emerald-100 text-emerald-700"
-                    : "bg-slate-200 text-slate-700"
+                    : error
+                      ? "bg-rose-100 text-rose-700"
+                      : overview
+                        ? "bg-slate-200 text-slate-700"
+                        : "bg-slate-100 text-slate-500"
                 }`}
               >
-                {overview?.groq_mode === "groq_live" ? "Groq Live" : "Local Demo"}
+                {overview?.groq_mode === "groq_live"
+                  ? "Groq Live"
+                  : error
+                    ? "Auth Error"
+                    : overview
+                      ? "Local Demo"
+                      : "Connecting…"}
               </span>
             </div>
             <div className="flex items-center justify-between">
