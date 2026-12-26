@@ -1,0 +1,42 @@
+# Environments & Python
+.venv/
+.venv-*/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Secrets & Credentials — NEVER commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+service_account*.json
+config/credentials.json
+
+# Local runtime data
+data/runtime/
+*.sqlite
+*.db
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+npm-debug.log*
+.vite/
+
+# macOS / IDE
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo

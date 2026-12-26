@@ -1,0 +1,27 @@
+# Free-tier deployment blueprint for Render (https://render.com)
+services:
+  - type: web
+    name: talentops-ai
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    autoDeploy: false
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DATA_BACKEND
+        value: demo
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      - key: GROQ_FALLBACK_MODEL
+        value: openai/gpt-oss-20b
+      - key: API_AUTH_KEY
+        generateValue: true
+      - key: RATE_LIMIT_REQUESTS_PER_MINUTE
+        value: "30"
+      - key: DAILY_TOKEN_BUDGET
+        value: "250000"
+      - key: CORS_ORIGINS
+        sync: false
