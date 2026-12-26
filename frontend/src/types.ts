@@ -43,9 +43,12 @@ export interface Candidate {
 
 export interface FunnelStageMetric {
   stage: string;
+  transition: string;
   count: number;
   reached_count: number;
   conversion_from_previous_pct: number;
+  drop_count: number;
+  drop_pct: number;
   avg_days_in_stage: number;
 }
 
@@ -214,8 +217,12 @@ export interface PublicConfig {
   groq_timeout_seconds: number;
   groq_max_retries: number;
   rate_limit_requests_per_minute: number;
+  public_chat_rate_limit_per_minute?: number;
   daily_token_budget: number;
+  session_token_budget?: number;
   max_agent_tool_steps: number;
   auth_required: boolean;
+  admin_auth_required?: boolean;
+  public_demo_mode?: boolean;
   google_sheets_configured: boolean;
 }

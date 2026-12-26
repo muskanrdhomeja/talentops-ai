@@ -90,19 +90,17 @@ export default function AssistantTab({ onRefresh, onNotify, onGoApprovals }: Pro
               className={`flex ${msg.role === "user" ? "justify-end" : "justify-start"}`}
             >
               <div
-                className={`max-w-[88%] rounded-2xl px-4 py-3 text-sm leading-relaxed space-y-2.5 ${
+                className={`max-w-[92%] rounded-2xl px-4 py-3 text-sm leading-relaxed space-y-2.5 ${
                   msg.role === "user"
                     ? "bg-indigo-600 text-white rounded-br-sm"
                     : "bg-slate-100 text-slate-800 rounded-bl-sm"
                 }`}
               >
-                <div className="space-y-1">
-                  {msg.content.split("\n").map((line, lIdx) => (
-                    <p key={lIdx} className={line.trim() === "" ? "h-1" : ""}>
-                      {renderInlineBold(line)}
-                    </p>
-                  ))}
-                </div>
+                {msg.role === "user" ? (
+                  <div>{msg.content}</div>
+                ) : (
+                  <div className="space-y-2">{renderMarkdownBlocks(msg.content)}</div>
+                )}
 
                 {/* Security warnings */}
                 {msg.meta?.security_warnings && msg.meta.security_warnings.length > 0 && (
@@ -248,11 +246,126 @@ export default function AssistantTab({ onRefresh, onNotify, onGoApprovals }: Pro
   );
 }
 
-function renderInlineBold(text: string) {
-  const parts = text.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g);
+function isTableRow(line: string): boolean {
+  const t = line.trim();
+  return t.startsWith("|") && t.includes("|", 1);
+}
+
+function isTableSeparator(line: string): boolean {
+  const t = line.trim();
+  return /^\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(t);
+}
+
+function parseTableCells(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|")) trimmed = trimmed.slice(0, -1);
+  return trimmed.split("|").map((c) => c.trim());
+}
+
+function renderMarkdownBlocks(content: string) {
+  const lines = content.split("\n");
+  const blocks: JSX.Element[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // GFM pipe table
+    if (
+      isTableRow(line) &&
+      i + 1 < lines.length &&
+      isTableSeparator(lines[i + 1])
+    ) {
+      const headers = parseTableCells(line);
+      const rows: string[][] = [];
+      i += 2;
+      while (i < lines.length && isTableRow(lines[i])) {
+        rows.push(parseTableCells(lines[i]));
+        i += 1;
+      }
+      blocks.push(
+        <div
+          key={`tbl-${i}`}
+          className="overflow-x-auto rounded-lg border border-slate-200 bg-white my-1.5"
+        >
+          <table className="w-full text-left text-xs border-collapse">
+            <thead className="bg-slate-50 border-b border-slate-200 text-slate-700">
+              <tr>
+                {headers.map((h, hi) => (
+                  <th key={hi} className="px-3 py-2 font-semibold whitespace-nowrap">
+                    {renderInline(h)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {rows.map((row, ri) => (
+                <tr key={ri} className="hover:bg-slate-50/70">
+                  {headers.map((_, ci) => (
+                    <td key={ci} className="px-3 py-1.5 text-slate-700 align-top">
+                      {renderInline(row[ci] ?? "")}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+      continue;
+    }
+
+    // Bullet list
+    if (/^\s*[-*]\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        items.push(lines[i].replace(/^\s*[-*]\s+/, ""));
+        i += 1;
+      }
+      blocks.push(
+        <ul key={`ul-${i}`} className="list-disc pl-5 space-y-1">
+          {items.map((it, idx) => (
+            <li key={idx}>{renderInline(it)}</li>
+          ))}
+        </ul>
+      );
+      continue;
+    }
+
+    // Blank line
+    if (line.trim() === "") {
+      i += 1;
+      continue;
+    }
+
+    // Regular paragraph / heading line
+    blocks.push(<p key={`p-${i}`}>{renderInline(line)}</p>);
+    i += 1;
+  }
+
+  return blocks;
+}
+
+function renderInline(text: string) {
+  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)/g);
   return parts.map((part, idx) => {
     if (part.startsWith("**") && part.endsWith("**")) {
-      return <strong key={idx} className="font-semibold text-slate-900">{part.slice(2, -2)}</strong>;
+      return (
+        <strong key={idx} className="font-semibold text-slate-900">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    if (part.startsWith("`") && part.endsWith("`")) {
+      return (
+        <code
+          key={idx}
+          className="px-1 py-0.5 rounded bg-slate-200/80 font-mono text-[12px] text-slate-800"
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
     }
     if (part.startsWith("*") && part.endsWith("*")) {
       return <em key={idx}>{part.slice(1, -1)}</em>;

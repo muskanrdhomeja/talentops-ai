@@ -19,6 +19,17 @@ def test_funnel_is_monotonic(demo_store: LocalDemoStore) -> None:
     assert reached == sorted(reached, reverse=True)
     assert funnel[0].reached_count == len(demo_store.list_candidates())
 
+    by_stage = {s.stage: s for s in funnel}
+    assert by_stage["Screened"].transition == "Applied → Screened"
+    assert by_stage["Screened"].conversion_from_previous_pct == 64.3
+    assert by_stage["Screened"].drop_count == 10
+    assert by_stage["Interview"].transition == "Screened → Interview"
+    assert by_stage["Interview"].conversion_from_previous_pct == 77.8
+    assert by_stage["Offer"].transition == "Interview → Offer"
+    assert by_stage["Offer"].conversion_from_previous_pct == 50.0
+    assert by_stage["Hired"].transition == "Offer → Hired"
+    assert by_stage["Hired"].conversion_from_previous_pct == 57.1
+
 
 def test_source_metrics_and_referral_strength(demo_store: LocalDemoStore) -> None:
     sources = compute_source_metrics(demo_store.list_candidates())

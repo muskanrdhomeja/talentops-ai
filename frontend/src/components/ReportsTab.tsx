@@ -68,9 +68,11 @@ export default function ReportsTab({ refreshKey }: { refreshKey: number }) {
           <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
             <tr>
               <th className="px-5 py-2.5">Stage</th>
+              <th className="px-5 py-2.5">Transition</th>
               <th className="px-5 py-2.5">Currently In Stage</th>
               <th className="px-5 py-2.5">Reached Stage</th>
-              <th className="px-5 py-2.5">Conversion From Prev</th>
+              <th className="px-5 py-2.5">Conversion</th>
+              <th className="px-5 py-2.5">Drop-Off</th>
               <th className="px-5 py-2.5">Avg Days in Stage</th>
             </tr>
           </thead>
@@ -78,10 +80,14 @@ export default function ReportsTab({ refreshKey }: { refreshKey: number }) {
             {report.funnel.map((s) => (
               <tr key={s.stage}>
                 <td className="px-5 py-2.5 font-semibold text-slate-900">{s.stage}</td>
+                <td className="px-5 py-2.5 text-slate-600">{s.transition}</td>
                 <td className="px-5 py-2.5">{s.count}</td>
                 <td className="px-5 py-2.5">{s.reached_count}</td>
                 <td className="px-5 py-2.5 font-medium text-indigo-700">
                   {s.conversion_from_previous_pct}%
+                </td>
+                <td className="px-5 py-2.5 text-slate-600">
+                  {s.drop_count > 0 ? `-${s.drop_count} (${s.drop_pct}%)` : "—"}
                 </td>
                 <td className="px-5 py-2.5">{s.avg_days_in_stage}d</td>
               </tr>

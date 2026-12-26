@@ -196,3 +196,42 @@ def test_duplicate_pending_approval_blocked_in_tool(
     assert apr2 is None
     assert "already exists" in payload2["error"].lower()
     assert len(approval_store.list(status="pending")) == 1
+
+
+def test_quota_exhaustion_and_rate_limit_fallback_cleanly(
+    demo_store: LocalDemoStore,
+    approval_store: ApprovalStore,
+) -> None:
+    settings = Settings(app_env="test", groq_api_key="gsk_test_dummy_key_not_real")
+    mock_groq = MagicMock()
+
+    # Global daily budget exhausted
+    global_tel = TelemetryTracker(daily_token_budget=100)
+    global_tel.record_request("groq_live", latency_ms=10.0, prompt_tokens=60, completion_tokens=50)
+    agent_g = TalentOpsAgent(
+        settings, demo_store, approval_store, TelemetryTracker(), global_telemetry=global_tel, groq_client=mock_groq
+    )
+    resp_g = agent_g.run("Generate a recruitment funnel summary")
+    assert resp_g.mode == "local_demo_fallback"
+    assert any("daily groq demo quota" in w.lower() for w in resp_g.security_warnings)
+    assert mock_groq.chat.completions.create.call_count == 0
+
+    # Session budget exhausted
+    sess_tel = TelemetryTracker(daily_token_budget=100)
+    sess_tel.record_request("groq_live", latency_ms=10.0, prompt_tokens=80, completion_tokens=40)
+    agent_s = TalentOpsAgent(settings, demo_store, approval_store, sess_tel, groq_client=mock_groq)
+    resp_s = agent_s.run("Generate a recruitment funnel summary")
+    assert resp_s.mode == "local_demo_fallback"
+    assert any("session groq token limit" in w.lower() for w in resp_s.security_warnings)
+
+    # Groq 429 RateLimitError
+    class RateLimitError(Exception):
+        pass
+
+    mock_groq.chat.completions.create.side_effect = RateLimitError("429 Too Many Requests")
+    agent_rl = TalentOpsAgent(
+        settings, demo_store, approval_store, TelemetryTracker(), groq_client=mock_groq
+    )
+    resp_rl = agent_rl.run("Generate a recruitment funnel summary")
+    assert resp_rl.mode == "local_demo_fallback"
+    assert any("rate limit" in w.lower() for w in resp_rl.security_warnings)

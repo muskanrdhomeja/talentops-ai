@@ -67,8 +67,24 @@ export default function SystemTab({ refreshKey }: { refreshKey: number }) {
               <ConfigRow label="Data Backend" value={config.data_backend} />
               <ConfigRow label="Primary Model" value={config.groq_model} />
               <ConfigRow label="Fallback Model" value={config.groq_fallback_model} />
-              <ConfigRow label="Rate Limit" value={`${config.rate_limit_requests_per_minute} req/min`} />
-              <ConfigRow label="Auth Required" value={config.auth_required ? "Yes" : "Dev Optional"} />
+              <ConfigRow
+                label="Rate Limit"
+                value={`${
+                  config.public_demo_mode
+                    ? (config.public_chat_rate_limit_per_minute ?? 8)
+                    : config.rate_limit_requests_per_minute
+                } req/min`}
+              />
+              <ConfigRow
+                label="Access Mode"
+                value={
+                  config.public_demo_mode
+                    ? "Public Sandbox (Admin Key Protected)"
+                    : config.auth_required
+                      ? "API Key Required"
+                      : "Dev Optional"
+                }
+              />
             </div>
           )}
         </div>

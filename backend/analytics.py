@@ -43,20 +43,34 @@ def compute_funnel_metrics(candidates: list[dict[str, Any]]) -> list[FunnelStage
 
     metrics: list[FunnelStageMetric] = []
     prev_reached: int | None = None
+    prev_stage: str | None = None
     for stage in STAGE_ORDER:
         stage_reached = reached[stage]
-        conv = 100.0 if prev_reached is None else _pct(stage_reached, prev_reached)
+        if prev_reached is None or prev_stage is None:
+            transition = "Baseline (Entered Funnel)"
+            conv = 100.0
+            drop_count = 0
+            drop_pct = 0.0
+        else:
+            transition = f"{prev_stage} → {stage}"
+            conv = _pct(stage_reached, prev_reached)
+            drop_count = max(0, prev_reached - stage_reached)
+            drop_pct = round(100.0 - conv, 1) if prev_reached > 0 else 0.0
         avg_days = round(days_sum[stage] / counts[stage], 1) if counts[stage] else 0.0
         metrics.append(
             FunnelStageMetric(
                 stage=stage,
+                transition=transition,
                 count=counts[stage],
                 reached_count=stage_reached,
                 conversion_from_previous_pct=conv,
+                drop_count=drop_count,
+                drop_pct=drop_pct,
                 avg_days_in_stage=avg_days,
             )
         )
         prev_reached = stage_reached
+        prev_stage = stage
     return metrics
 
 

@@ -37,11 +37,18 @@ class Settings(BaseSettings):
 
     # Usage limits & agent guardrails
     rate_limit_requests_per_minute: int = Field(default=30, ge=1, le=600)
-    daily_token_budget: int = Field(default=250_000, ge=1_000, le=50_000_000)
+    public_chat_rate_limit_per_minute: int = Field(default=8, ge=1, le=120)
+    daily_token_budget: int = Field(default=200_000, ge=1_000, le=50_000_000)
+    session_token_budget: int = Field(default=30_000, ge=500, le=1_000_000)
+    max_demo_sessions: int = Field(default=100, ge=5, le=2000)
+    demo_session_ttl_seconds: int = Field(default=1800, ge=60, le=86400)
     max_agent_tool_steps: int = Field(default=5, ge=1, le=12)
 
     # Security & auth
     api_auth_key: str = Field(default="", repr=False)
+    # Explicit opt-in recruiter-accessible sandbox mode (ONLY active when DATA_BACKEND=demo!).
+    # Keeps APP_ENV=production security headers, rate limits, HITL approvals, and admin auth active.
+    public_demo_mode: bool = False
     cors_origins: str = (
         "http://localhost:5173,http://127.0.0.1:5173,"
         "http://localhost:8000,http://127.0.0.1:8000"
@@ -75,8 +82,20 @@ class Settings(BaseSettings):
         return self.app_env == "production"
 
     @property
+    def effective_public_demo_mode(self) -> bool:
+        """Public demo sandbox is strictly restricted to synthetic DATA_BACKEND=demo."""
+        return bool(self.public_demo_mode and self.data_backend == "demo")
+
+    @property
     def auth_required(self) -> bool:
-        """Always enforce auth if API_AUTH_KEY is set, or in production mode."""
+        """Enforce API-key auth whenever not in explicit synthetic public demo mode."""
+        if self.effective_public_demo_mode:
+            return False
+        return bool(self.api_auth_key) or self.is_production
+
+    @property
+    def admin_auth_required(self) -> bool:
+        """Privileged admin endpoints always require API_AUTH_KEY in production or when configured."""
         return bool(self.api_auth_key) or self.is_production
 
     def safe_public_config(self) -> dict[str, object]:
@@ -94,9 +113,13 @@ class Settings(BaseSettings):
             "groq_timeout_seconds": self.groq_timeout_seconds,
             "groq_max_retries": self.groq_max_retries,
             "rate_limit_requests_per_minute": self.rate_limit_requests_per_minute,
+            "public_chat_rate_limit_per_minute": self.public_chat_rate_limit_per_minute,
             "daily_token_budget": self.daily_token_budget,
+            "session_token_budget": self.session_token_budget,
             "max_agent_tool_steps": self.max_agent_tool_steps,
             "auth_required": self.auth_required,
+            "admin_auth_required": self.admin_auth_required,
+            "public_demo_mode": self.effective_public_demo_mode,
             "google_sheets_configured": bool(
                 self.data_backend == "google_sheets"
                 and self.google_sheet_id

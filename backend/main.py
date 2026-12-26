@@ -58,8 +58,10 @@ from backend.schemas import (
 from backend.security import (
     enforce_rate_limit,
     sanitize_row_for_export,
+    verify_admin_api_key,
     verify_api_key,
 )
+from backend.sessions import SESSION_COOKIE_NAME, SessionSandboxManager
 from backend.telemetry import TelemetryTracker
 
 logger = logging.getLogger(__name__)
@@ -96,6 +98,11 @@ def create_app(
         telemetry=telemetry,
         groq_client=groq_client,
     )
+    sessions = (
+        SessionSandboxManager(cfg, global_telemetry=telemetry, groq_client=groq_client)
+        if cfg.effective_public_demo_mode
+        else None
+    )
     configure_mcp_runtime(active_store, approvals)
 
     app = FastAPI(
@@ -113,21 +120,53 @@ def create_app(
     app.state.approvals = approvals
     app.state.telemetry = telemetry
     app.state.agent = agent
+    app.state.sessions = sessions
 
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_origin_list,
-        allow_credentials=False,
+        allow_credentials=True,
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["Content-Type", "X-API-Key", "Authorization"],
     )
+
+    def _ctx(request: Request) -> tuple[DataStore, ApprovalStore, TelemetryTracker, TalentOpsAgent]:
+        """Resolve per-visitor isolated sandbox in public demo mode, else shared runtime."""
+        if sessions is None:
+            return active_store, approvals, telemetry, agent
+        sess = getattr(request.state, "visitor_session", None)
+        if sess is None:
+            sess, is_new = sessions.get_or_create(request.cookies.get(SESSION_COOKIE_NAME))
+            request.state.visitor_session = sess
+            request.state.set_session_cookie = is_new
+        return sess.store, sess.approvals, sess.telemetry, sess.agent
 
     @app.middleware("http")
     async def security_and_logging_middleware(request: Request, call_next: Any) -> Any:
         request_id = uuid.uuid4().hex[:12]
         t0 = time.perf_counter()
+
+        if sessions is not None and request.url.path.startswith("/api/"):
+            sess, is_new = sessions.get_or_create(request.cookies.get(SESSION_COOKIE_NAME))
+            request.state.visitor_session = sess
+            request.state.set_session_cookie = is_new
+
         response = await call_next(request)
         latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+
+        if getattr(request.state, "set_session_cookie", False):
+            sess = request.state.visitor_session
+            forwarded_proto = request.headers.get("x-forwarded-proto", "").lower()
+            is_https = forwarded_proto == "https" or request.url.scheme == "https"
+            response.set_cookie(
+                key=SESSION_COOKIE_NAME,
+                value=sess.session_id,
+                httponly=True,
+                samesite="lax",
+                secure=cfg.is_production and is_https,
+                max_age=cfg.demo_session_ttl_seconds,
+                path="/",
+            )
 
         response.headers["X-Request-ID"] = request_id
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -164,14 +203,17 @@ def create_app(
 
     # ---- Health & Configuration ----
     @app.get("/api/health", tags=["System"])
-    def health() -> dict[str, Any]:
+    def health(request: Request) -> dict[str, Any]:
+        _, sess_approvals, _, _ = _ctx(request)
         return {
             "status": "ok",
             "app": cfg.app_name,
             "version": cfg.app_version,
             "data_source": active_store.source_name,
             "groq_mode": "groq_live" if cfg.has_groq_key else "local_demo_fallback",
-            "pending_approvals": len(approvals.list(status="pending")),
+            "public_demo_mode": cfg.effective_public_demo_mode,
+            "auth_mode": "public_demo_sandbox" if cfg.effective_public_demo_mode else "api_key_required",
+            "pending_approvals": len(sess_approvals.list(status="pending")),
         }
 
     @app.get("/api/config", tags=["System"], dependencies=[Depends(verify_api_key)])
@@ -179,16 +221,28 @@ def create_app(
         return cfg.safe_public_config()
 
     @app.get("/api/telemetry", tags=["System"], dependencies=[Depends(verify_api_key)])
-    def get_telemetry() -> dict[str, Any]:
-        return telemetry.snapshot()
+    def get_telemetry(request: Request) -> dict[str, Any]:
+        _, _, sess_telemetry, _ = _ctx(request)
+        return sess_telemetry.snapshot()
+
+    @app.get("/api/admin/telemetry", tags=["Admin"], dependencies=[Depends(verify_admin_api_key)])
+    def get_admin_telemetry() -> dict[str, Any]:
+        return {
+            "global": telemetry.snapshot(),
+            "active_demo_sessions": sessions.active_count() if sessions is not None else 0,
+        }
 
     # ---- Dashboard Overview & Reports ----
     @app.get("/api/overview", tags=["Analytics"], dependencies=[Depends(verify_api_key)])
-    def get_overview(stale_threshold_days: int = Query(default=10, ge=3, le=90)) -> dict[str, Any]:
-        candidates = active_store.list_candidates()
-        employees = active_store.list_employees()
+    def get_overview(
+        request: Request,
+        stale_threshold_days: int = Query(default=10, ge=3, le=90),
+    ) -> dict[str, Any]:
+        sess_store, sess_approvals, _, _ = _ctx(request)
+        candidates = sess_store.list_candidates()
+        employees = sess_store.list_employees()
         report = generate_recruitment_report(
-            candidates, employees, active_store.source_name, stale_threshold_days
+            candidates, employees, sess_store.source_name, stale_threshold_days
         )
         return {
             "report": report,
@@ -196,7 +250,7 @@ def create_app(
             "sources": compute_source_metrics(candidates),
             "departments": compute_department_metrics(candidates, employees),
             "bottlenecks": detect_bottlenecks(candidates, stale_threshold_days),
-            "pending_approvals_count": len(approvals.list(status="pending")),
+            "pending_approvals_count": len(sess_approvals.list(status="pending")),
             "groq_mode": "groq_live" if cfg.has_groq_key else "local_demo_fallback",
         }
 
@@ -207,12 +261,14 @@ def create_app(
         dependencies=[Depends(verify_api_key)],
     )
     def get_recruitment_report(
+        request: Request,
         stale_threshold_days: int = Query(default=10, ge=3, le=90),
     ) -> RecruitmentReport:
+        sess_store, _, _, _ = _ctx(request)
         return generate_recruitment_report(
-            active_store.list_candidates(),
-            active_store.list_employees(),
-            active_store.source_name,
+            sess_store.list_candidates(),
+            sess_store.list_employees(),
+            sess_store.source_name,
             stale_threshold_days,
         )
 
@@ -221,8 +277,9 @@ def create_app(
         tags=["Analytics"],
         dependencies=[Depends(verify_api_key)],
     )
-    def export_candidates_csv() -> StreamingResponse:
-        rows = [sanitize_row_for_export(c) for c in active_store.list_candidates()]
+    def export_candidates_csv(request: Request) -> StreamingResponse:
+        sess_store, _, _, _ = _ctx(request)
+        rows = [sanitize_row_for_export(c) for c in sess_store.list_candidates()]
         buf = io.StringIO()
         if rows:
             writer = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
@@ -240,6 +297,7 @@ def create_app(
     # ---- Candidates & Employees (Reads direct, Writes queue Human Approval!) ----
     @app.get("/api/candidates", tags=["Pipeline"], dependencies=[Depends(verify_api_key)])
     def list_candidates(
+        request: Request,
         department: str | None = None,
         role: str | None = None,
         stage: str | None = None,
@@ -247,12 +305,13 @@ def create_app(
         query: str | None = None,
         stale_only: bool = False,
     ) -> dict[str, Any]:
-        items = active_store.list_candidates(department, role, stage, source, query, stale_only)
+        sess_store, _, _, _ = _ctx(request)
+        items = sess_store.list_candidates(department, role, stage, source, query, stale_only)
         return {"count": len(items), "candidates": items}
 
-    def _create_approval_or_409(**kwargs: Any) -> ApprovalRequest:
+    def _create_approval_or_409(target_approvals: ApprovalStore, **kwargs: Any) -> ApprovalRequest:
         try:
-            return approvals.create(**kwargs)
+            return target_approvals.create(**kwargs)
         except ApprovalAlreadyPendingError as exc:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -266,13 +325,15 @@ def create_app(
         tags=["Pipeline"],
         dependencies=[Depends(verify_api_key)],
     )
-    def queue_add_candidate(payload: CandidateCreate) -> ApprovalRequest:
-        if active_store.get_candidate(payload.candidate_id) is not None:
+    def queue_add_candidate(request: Request, payload: CandidateCreate) -> ApprovalRequest:
+        sess_store, sess_approvals, _, _ = _ctx(request)
+        if sess_store.get_candidate(payload.candidate_id) is not None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Candidate {payload.candidate_id} already exists.",
             )
         return _create_approval_or_409(
+            sess_approvals,
             action_type="add_candidate",
             target_id=payload.candidate_id,
             summary=f"Add candidate {payload.name} ({payload.candidate_id}) for {payload.role}",
@@ -288,14 +349,19 @@ def create_app(
         tags=["Pipeline"],
         dependencies=[Depends(verify_api_key)],
     )
-    def queue_update_candidate_stage(payload: CandidateStageUpdatePayload) -> ApprovalRequest:
-        existing = active_store.get_candidate(payload.candidate_id)
+    def queue_update_candidate_stage(
+        request: Request,
+        payload: CandidateStageUpdatePayload,
+    ) -> ApprovalRequest:
+        sess_store, sess_approvals, _, _ = _ctx(request)
+        existing = sess_store.get_candidate(payload.candidate_id)
         if existing is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Candidate {payload.candidate_id} not found.",
             )
         return _create_approval_or_409(
+            sess_approvals,
             action_type="update_candidate_stage",
             target_id=existing["candidate_id"],
             summary=f"Move {existing['name']} ({existing['candidate_id']}) from {existing['stage']} → {payload.new_stage}",
@@ -312,8 +378,9 @@ def create_app(
         tags=["Workflows"],
         dependencies=[Depends(verify_api_key)],
     )
-    def queue_flag_stale(payload: WorkflowActionRequest) -> ApprovalRequest:
-        cands = active_store.list_candidates()
+    def queue_flag_stale(request: Request, payload: WorkflowActionRequest) -> ApprovalRequest:
+        sess_store, sess_approvals, _, _ = _ctx(request)
+        cands = sess_store.list_candidates()
         affected = [
             c["candidate_id"]
             for c in cands
@@ -321,6 +388,7 @@ def create_app(
             and c["days_in_stage"] >= payload.stale_threshold_days
         ]
         return _create_approval_or_409(
+            sess_approvals,
             action_type="flag_stale_candidates",
             target_id="PIPELINE_BATCH",
             summary=f"Flag {len(affected)} candidates idle ≥ {payload.stale_threshold_days} days",
@@ -334,8 +402,13 @@ def create_app(
         )
 
     @app.get("/api/employees", tags=["Employees"], dependencies=[Depends(verify_api_key)])
-    def list_employees(department: str | None = None, query: str | None = None) -> dict[str, Any]:
-        items = active_store.list_employees(department, query)
+    def list_employees(
+        request: Request,
+        department: str | None = None,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        sess_store, _, _, _ = _ctx(request)
+        items = sess_store.list_employees(department, query)
         return {"count": len(items), "employees": items}
 
     @app.post(
@@ -345,13 +418,15 @@ def create_app(
         tags=["Employees"],
         dependencies=[Depends(verify_api_key)],
     )
-    def queue_add_employee(payload: EmployeeCreate) -> ApprovalRequest:
-        if active_store.get_employee(payload.employee_id) is not None:
+    def queue_add_employee(request: Request, payload: EmployeeCreate) -> ApprovalRequest:
+        sess_store, sess_approvals, _, _ = _ctx(request)
+        if sess_store.get_employee(payload.employee_id) is not None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Employee {payload.employee_id} already exists.",
             )
         return _create_approval_or_409(
+            sess_approvals,
             action_type="add_employee",
             target_id=payload.employee_id,
             summary=f"Add employee {payload.name} ({payload.employee_id}, {payload.department})",
@@ -367,14 +442,16 @@ def create_app(
         tags=["Employees"],
         dependencies=[Depends(verify_api_key)],
     )
-    def queue_salary_update(payload: SalaryUpdatePayload) -> ApprovalRequest:
-        existing = active_store.get_employee(payload.employee_id)
+    def queue_salary_update(request: Request, payload: SalaryUpdatePayload) -> ApprovalRequest:
+        sess_store, sess_approvals, _, _ = _ctx(request)
+        existing = sess_store.get_employee(payload.employee_id)
         if existing is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Employee {payload.employee_id} not found.",
             )
         return _create_approval_or_409(
+            sess_approvals,
             action_type="update_employee_salary",
             target_id=existing["employee_id"],
             summary=f"Update {existing['name']} ({existing['employee_id']}) salary: {existing['salary']:,} → {payload.new_salary:,}",
@@ -391,14 +468,16 @@ def create_app(
         tags=["Employees"],
         dependencies=[Depends(verify_api_key)],
     )
-    def queue_delete_employee(payload: EmployeeDeletePayload) -> ApprovalRequest:
-        existing = active_store.get_employee(payload.employee_id)
+    def queue_delete_employee(request: Request, payload: EmployeeDeletePayload) -> ApprovalRequest:
+        sess_store, sess_approvals, _, _ = _ctx(request)
+        existing = sess_store.get_employee(payload.employee_id)
         if existing is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Employee {payload.employee_id} not found.",
             )
         return _create_approval_or_409(
+            sess_approvals,
             action_type="delete_employee",
             target_id=existing["employee_id"],
             summary=f"Delete employee {existing['name']} ({existing['employee_id']}, {existing['department']})",
@@ -411,9 +490,11 @@ def create_app(
     # ---- Human-in-the-Loop Approvals ----
     @app.get("/api/approvals", tags=["Approvals"], dependencies=[Depends(verify_api_key)])
     def list_approvals(
+        request: Request,
         approval_status: Annotated[ApprovalStatus | None, Query(alias="status")] = None,
     ) -> dict[str, Any]:
-        items = approvals.list(status=approval_status)
+        _, sess_approvals, _, _ = _ctx(request)
+        items = sess_approvals.list(status=approval_status)
         return {"count": len(items), "approvals": items}
 
     @app.post(
@@ -421,10 +502,15 @@ def create_app(
         tags=["Approvals"],
         dependencies=[Depends(verify_api_key)],
     )
-    def approve_request(approval_id: str, decision: ApprovalDecision) -> dict[str, Any]:
+    def approve_request(
+        request: Request,
+        approval_id: str,
+        decision: ApprovalDecision,
+    ) -> dict[str, Any]:
+        sess_store, sess_approvals, _, _ = _ctx(request)
         try:
-            updated, result = approvals.approve(
-                approval_id, active_store, reviewer=decision.reviewer, note=decision.note
+            updated, result = sess_approvals.approve(
+                approval_id, sess_store, reviewer=decision.reviewer, note=decision.note
             )
             return {"approval": updated, "execution": result}
         except ApprovalNotFoundError as exc:
@@ -443,9 +529,14 @@ def create_app(
         tags=["Approvals"],
         dependencies=[Depends(verify_api_key)],
     )
-    def reject_request(approval_id: str, decision: ApprovalDecision) -> dict[str, Any]:
+    def reject_request(
+        request: Request,
+        approval_id: str,
+        decision: ApprovalDecision,
+    ) -> dict[str, Any]:
+        _, sess_approvals, _, _ = _ctx(request)
         try:
-            updated = approvals.reject(
+            updated = sess_approvals.reject(
                 approval_id, reviewer=decision.reviewer, note=decision.note
             )
             return {"approval": updated}
@@ -461,8 +552,9 @@ def create_app(
         tags=["Agent"],
         dependencies=[Depends(verify_api_key), Depends(enforce_rate_limit)],
     )
-    def chat(payload: ChatRequest) -> ChatResponse:
-        return agent.run(payload.message, payload.history)
+    def chat(request: Request, payload: ChatRequest) -> ChatResponse:
+        _, _, _, sess_agent = _ctx(request)
+        return sess_agent.run(payload.message, payload.history)
 
     # ---- FastMCP Tool Introspection ----
     @app.get("/api/mcp/tools", tags=["MCP"], dependencies=[Depends(verify_api_key)])
@@ -495,17 +587,18 @@ def create_app(
         eval_cfg = Settings(app_env="test", groq_api_key="")
         return run_eval_suite(settings=eval_cfg)
 
-    # ---- Reset Synthetic Demo Data ----
+    # ---- Reset Synthetic Demo Data (scoped to visitor sandbox in public demo mode) ----
     @app.post("/api/demo/reset", tags=["System"], dependencies=[Depends(verify_api_key)])
-    def reset_demo() -> dict[str, str]:
+    def reset_demo(request: Request) -> dict[str, str]:
         if cfg.data_backend != "demo":
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Reset is only available in local demo mode.",
             )
-        active_store.reset()
-        approvals.reset()
-        telemetry.reset()
+        sess_store, sess_approvals, sess_telemetry, _ = _ctx(request)
+        sess_store.reset()
+        sess_approvals.reset()
+        sess_telemetry.reset()
         return {"message": "Synthetic demo workspace reset successfully."}
 
     # ---- Static React Frontend Serving (Production / Single-Process Local Demo) ----

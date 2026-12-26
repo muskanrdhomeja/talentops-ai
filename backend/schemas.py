@@ -146,9 +146,12 @@ class ApprovalDecision(BaseModel):
 
 class FunnelStageMetric(BaseModel):
     stage: str
+    transition: str = "Baseline"
     count: int
     reached_count: int
     conversion_from_previous_pct: float
+    drop_count: int = 0
+    drop_pct: float = 0.0
     avg_days_in_stage: float
 
 

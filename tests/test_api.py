@@ -127,3 +127,79 @@ def test_config_endpoint_never_leaks_secrets() -> None:
     body = resp.text
     assert "gsk_super_secret_should_never_leak" not in body
     assert "my_secret" not in body
+
+
+def test_public_demo_mode_allows_recruiters_and_protects_admin() -> None:
+    settings = Settings(
+        app_env="production",
+        data_backend="demo",
+        public_demo_mode=True,
+        api_auth_key="admin-only-secret-xyz",
+        public_chat_rate_limit_per_minute=2,
+    )
+    app = create_app(settings=settings)
+    c = TestClient(app)
+
+    # All 6 dashboard sections accessible without API key
+    assert c.get("/api/overview").status_code == 200
+    assert c.get("/api/candidates").status_code == 200
+    assert c.get("/api/employees").status_code == 200
+    assert c.get("/api/approvals").status_code == 200
+    assert c.get("/api/reports/recruitment").status_code == 200
+    assert c.get("/api/mcp/tools").status_code == 200
+    assert c.get("/api/telemetry").status_code == 200
+    assert c.get("/api/config").status_code == 200
+
+    # Admin endpoint remains strictly locked behind API_AUTH_KEY
+    assert c.get("/api/admin/telemetry").status_code == 401
+    assert c.get("/api/admin/telemetry", headers={"X-API-Key": "wrong"}).status_code == 401
+    assert c.get("/api/admin/telemetry", headers={"X-API-Key": "admin-only-secret-xyz"}).status_code == 200
+
+    # Stricter public chat rate limit enforced
+    assert c.post("/api/chat", json={"message": "Show funnel"}).status_code == 200
+    assert c.post("/api/chat", json={"message": "Show bottlenecks"}).status_code == 200
+    assert c.post("/api/chat", json={"message": "Show report"}).status_code == 429
+
+
+def test_public_demo_mode_isolates_visitor_sandboxes() -> None:
+    settings = Settings(
+        app_env="production",
+        data_backend="demo",
+        public_demo_mode=True,
+        api_auth_key="admin-secret-iso",
+    )
+    app = create_app(settings=settings)
+    visitor_a = TestClient(app)
+    visitor_b = TestClient(app)
+
+    # Visitor A queues & approves deleting EMP017
+    q = visitor_a.post(
+        "/api/employees/delete",
+        json={"employee_id": "EMP017", "reason": "Visitor A sandbox test"},
+    )
+    assert q.status_code == 202
+    apr_id = q.json()["approval_id"]
+    ap = visitor_a.post(
+        f"/api/approvals/{apr_id}/approve",
+        json={"reviewer": "Visitor A"},
+    )
+    assert ap.status_code == 200
+    assert visitor_a.get("/api/employees").json()["count"] == 17
+
+    # Visitor B must still see untouched synthetic directory and zero approvals
+    assert visitor_b.get("/api/employees").json()["count"] == 18
+    assert visitor_b.get("/api/approvals").json()["count"] == 0
+
+
+def test_public_demo_mode_ignored_for_non_demo_backend() -> None:
+    settings = Settings(
+        app_env="production",
+        data_backend="google_sheets",
+        public_demo_mode=True,
+        api_auth_key="must-still-require-key",
+    )
+    assert settings.effective_public_demo_mode is False
+    assert settings.auth_required is True
+    app = create_app(settings=settings, store=LocalDemoStore())
+    c = TestClient(app)
+    assert c.get("/api/employees").status_code == 401

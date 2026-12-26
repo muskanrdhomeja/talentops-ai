@@ -68,12 +68,19 @@ def detect_prompt_injection(text: str) -> list[str]:
     return flags
 
 
+def _extract_token(x_api_key: str | None, authorization: str | None) -> str:
+    token = x_api_key or ""
+    if not token and authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    return token
+
+
 def verify_api_key(
     request: Request,
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
     authorization: str | None = Header(default=None),
 ) -> None:
-    """Validate API key with constant-time comparison when auth is enabled."""
+    """Validate API key with constant-time comparison when auth is required."""
     settings = getattr(request.app.state, "settings", None) or get_settings()
     if not settings.auth_required:
         return
@@ -84,14 +91,36 @@ def verify_api_key(
             detail="Server authentication is required in production but API_AUTH_KEY is not configured.",
         )
 
-    token = x_api_key or ""
-    if not token and authorization and authorization.lower().startswith("bearer "):
-        token = authorization[7:].strip()
-
+    token = _extract_token(x_api_key, authorization)
     if not token or not secrets.compare_digest(token, settings.api_auth_key):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing API key.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+def verify_admin_api_key(
+    request: Request,
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    authorization: str | None = Header(default=None),
+) -> None:
+    """Strict auth for privileged admin endpoints even when public demo mode is enabled."""
+    settings = getattr(request.app.state, "settings", None) or get_settings()
+    if not settings.admin_auth_required:
+        return
+
+    if not settings.api_auth_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Admin authentication requires API_AUTH_KEY to be configured.",
+        )
+
+    token = _extract_token(x_api_key, authorization)
+    if not token or not secrets.compare_digest(token, settings.api_auth_key):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Admin API key required for this operation.",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
@@ -130,14 +159,19 @@ rate_limiter = SlidingWindowRateLimiter(
 
 
 def enforce_rate_limit(request: Request) -> None:
-    """FastAPI dependency to rate-limit API requests per client IP."""
+    """FastAPI dependency to rate-limit API requests per client IP (stricter in public demo mode)."""
     settings = getattr(request.app.state, "settings", None) or get_settings()
-    rate_limiter.max_requests = settings.rate_limit_requests_per_minute
+    limit = (
+        settings.public_chat_rate_limit_per_minute
+        if settings.effective_public_demo_mode
+        else settings.rate_limit_requests_per_minute
+    )
+    rate_limiter.max_requests = limit
     client_host = request.client.host if request.client else "unknown"
     allowed, retry_after = rate_limiter.check(client_host)
     if not allowed:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=f"Rate limit exceeded ({settings.rate_limit_requests_per_minute} req/min). Retry in {retry_after}s.",
+            detail=f"Rate limit exceeded ({limit} req/min). Retry in {retry_after}s.",
             headers={"Retry-After": str(retry_after)},
         )
